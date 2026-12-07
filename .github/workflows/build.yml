@@ -1,0 +1,48 @@
+name: Build RootHide DEB
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install ldid xz
+      - name: Install RootHide Theos
+        run: |
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/ios-sdks"
+          mkdir -p "$HOME/theos/sdks"
+          cp -R "$RUNNER_TEMP/ios-sdks/"*.sdk "$HOME/theos/sdks/"
+      - name: Build package
+        run: make package FINALPACKAGE=1
+      - name: Upload DEB
+        uses: actions/upload-artifact@v4
+        with:
+          name: SugarCane17-RootHide
+          path: packages/*.deb
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '/^Version: / {print $2; exit}' control)
+          test -n "$version"
+          tag="v${version/\~/-}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; bump the package version to publish a new release."
+          else
+            if [[ "$version" == *~* ]]; then
+              gh release create "$tag" packages/*.deb --target "$GITHUB_SHA" --title "SugarCane17 $version" --generate-notes --prerelease
+            else
+              gh release create "$tag" packages/*.deb --target "$GITHUB_SHA" --title "SugarCane17 $version" --generate-notes --latest
+            fi
+          fi
