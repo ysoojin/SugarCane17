@@ -4,7 +4,7 @@
 #import <objc/message.h>
 #import <math.h>
 
-static char SCLabelKey, SCTimerKey;
+static char SCLabelKey;
 
 static UIView *SCFindSlider(UIView *view) {
     if (view.hidden || view.alpha < 0.05) return nil;
@@ -67,60 +67,61 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
     [host bringSubviewToFront:label];
 }
 
-static void SCStart(UIViewController *controller, BOOL brightness) {
-    SCRefresh(controller, brightness);
-    if (objc_getAssociatedObject(controller, &SCTimerKey)) return;
-    __weak UIViewController *weakController = controller;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) {
-        UIViewController *c = weakController;
-        if (!c || !c.isViewLoaded || !c.view.window) {
-            [t invalidate];
-            if (c) objc_setAssociatedObject(c, &SCTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return;
+ // Discover visible module controllers without assuming when their bundles load.
+static NSString *SCPath = @"/var/mobile/Media/SugarCane17-debug.txt";
+static NSMutableSet *SCSeen;
+static void SCLog(NSString *line) {
+    if ([SCSeen containsObject:line] || SCSeen.count >= 250) return;
+    [SCSeen addObject:line];
+    NSFileHandle *f = [NSFileHandle fileHandleForWritingAtPath:SCPath];
+    if (f) {
+        [f seekToEndOfFile];
+        [f writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [f closeFile];
+    }
+}
+static void SCViews(UIView *view, unsigned depth) {
+    if (depth > 6) return;
+    SCLog([NSString stringWithFormat:@"view %@ %.0fx%.0f", NSStringFromClass(view.class), view.bounds.size.width, view.bounds.size.height]);
+    for (UIView *child in view.subviews) SCViews(child, depth+1);
+}
+static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
+    if (depth > 30 || view.hidden || view.alpha < 0.01) return;
+    UIResponder *next = view.nextResponder;
+    NSString *vn = NSStringFromClass(view.class).lowercaseString;
+    NSString *cn = NSStringFromClass(next.class).lowercaseString;
+    BOOL cc = inCC || [vn containsString:@"controlcenter"] || [cn containsString:@"controlcenter"] ||
+        [vn hasPrefix:@"ccui"] || [cn hasPrefix:@"ccui"];
+    if ([next isKindOfClass:UIViewController.class] && cc) {
+        UIViewController *c = (UIViewController *)next;
+        if (c.isViewLoaded && c.view == view) {
+            SCLog([NSString stringWithFormat:@"controller %@ %.0fx%.0f", NSStringFromClass(c.class), view.bounds.size.width, view.bounds.size.height]);
+            BOOL brightness = [cn containsString:@"brightness"];
+            BOOL volume = [cn containsString:@"volume"] && ![cn containsString:@"elastic"];
+            if ((brightness || volume) && ![cn containsString:@"slider"] &&
+                view.bounds.size.width >= 24 && view.bounds.size.width <= 220 &&
+                view.bounds.size.height > view.bounds.size.width * 1.15) {
+                SCViews(view, 0);
+                SCRefresh(c, brightness);
+            }
         }
-        SCRefresh(c, brightness);
-    }];
-    objc_setAssociatedObject(controller, &SCTimerKey, timer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    }
+    for (UIView *child in [view.subviews copy]) SCScan(child, cc, depth+1);
 }
-
-static void SCStop(UIViewController *controller) {
-    NSTimer *timer = objc_getAssociatedObject(controller, &SCTimerKey);
-    [timer invalidate];
-    objc_setAssociatedObject(controller, &SCTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UILabel *label = objc_getAssociatedObject(controller, &SCLabelKey);
-    [label removeFromSuperview];
+static void SCScanWindows(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (!w.hidden && w.alpha > 0.01) SCScan(w, NO, 0);
+    }
 }
-
-%group Brightness
-%hook CCUIBrightnessModuleViewController
-- (void)viewDidLayoutSubviews { %orig; SCStart((UIViewController *)self, YES); }
-- (void)viewDidAppear:(BOOL)animated { %orig; SCStart((UIViewController *)self, YES); }
-- (void)viewDidDisappear:(BOOL)animated { %orig; SCStop((UIViewController *)self); }
-%end
-%end
-
-%group Volume
-%hook CCUIVolumeModuleViewController
-- (void)viewDidLayoutSubviews { %orig; SCStart((UIViewController *)self, NO); }
-- (void)viewDidAppear:(BOOL)animated { %orig; SCStart((UIViewController *)self, NO); }
-- (void)viewDidDisappear:(BOOL)animated { %orig; SCStop((UIViewController *)self); }
-%end
-%end
-
-static void SCInstall(void) {
-    static BOOL bright = NO, volume = NO;
-    Class b = NSClassFromString(@"CCUIBrightnessModuleViewController");
-    Class v = NSClassFromString(@"CCUIVolumeModuleViewController");
-    if (!bright && b && [b isSubclassOfClass:UIViewController.class]) { %init(Brightness); bright = YES; }
-    if (!volume && v && [v isSubclassOfClass:UIViewController.class]) { %init(Volume); volume = YES; }
-    NSLog(@"[SugarCane17] brightness=%d volume=%d", bright, volume);
-}
-
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        SCInstall();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ SCInstall(); });
+        SCSeen = [NSMutableSet set];
+        [@"SugarCane17 beta2\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
+        NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+            SCScanWindows();
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     });
 }
