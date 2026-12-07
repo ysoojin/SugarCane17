@@ -81,23 +81,6 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
 }
 
  // Discover visible module controllers without assuming when their bundles load.
-static NSString *SCPath = @"/var/mobile/Media/SugarCane17-debug.txt";
-static NSMutableSet *SCSeen;
-static void SCLog(NSString *line) {
-    if ([SCSeen containsObject:line] || SCSeen.count >= 250) return;
-    [SCSeen addObject:line];
-    NSFileHandle *f = [NSFileHandle fileHandleForWritingAtPath:SCPath];
-    if (f) {
-        [f seekToEndOfFile];
-        [f writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
-        [f closeFile];
-    }
-}
-static void SCViews(UIView *view, unsigned depth) {
-    if (depth > 6) return;
-    SCLog([NSString stringWithFormat:@"view %@ %.0fx%.0f", NSStringFromClass(view.class), view.bounds.size.width, view.bounds.size.height]);
-    for (UIView *child in view.subviews) SCViews(child, depth+1);
-}
 static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
     if (depth > 30 || view.hidden || view.alpha < 0.01) return;
     UIResponder *next = view.nextResponder;
@@ -108,13 +91,11 @@ static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
     if ([next isKindOfClass:UIViewController.class] && cc) {
         UIViewController *c = (UIViewController *)next;
         if (c.isViewLoaded && c.view == view) {
-            SCLog([NSString stringWithFormat:@"controller %@ %.0fx%.0f", NSStringFromClass(c.class), view.bounds.size.width, view.bounds.size.height]);
             BOOL brightness = [cn isEqualToString:@"ccuidisplaymoduleviewcontroller"];
             BOOL volume = [cn isEqualToString:@"mruvolumeviewcontroller"];
             if ((brightness || volume) && ![cn containsString:@"slider"] &&
                 view.bounds.size.width >= 24 && view.bounds.size.width <= 220 &&
                 view.bounds.size.height > view.bounds.size.width * 1.15) {
-                SCViews(view, 0);
                 SCRefresh(c, brightness);
             }
         }
@@ -132,8 +113,6 @@ static void SCScanWindows(void) {
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        SCSeen = [NSMutableSet set];
-        [@"SugarCane17 beta4\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             SCScanWindows();
