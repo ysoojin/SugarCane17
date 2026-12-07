@@ -6,6 +6,16 @@
 
 static char SCLabelKey;
 
+static UIView *SCFindExactSlider(UIView *view) {
+    if (view.hidden || view.alpha < 0.05) return nil;
+    if ([NSStringFromClass(view.class) isEqualToString:@"MRUContinuousSliderView"]) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = SCFindExactSlider(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static UIView *SCFindSlider(UIView *view) {
     if (view.hidden || view.alpha < 0.05) return nil;
     NSString *name = NSStringFromClass(view.class).lowercaseString;
@@ -40,7 +50,8 @@ static float SCVolume(UIView *slider) {
 static void SCRefresh(UIViewController *controller, BOOL brightness) {
     if (!controller.isViewLoaded || !controller.view.window) return;
     UIView *host = controller.view;
-    UIView *slider = SCFindSlider(host);
+    UIView *slider = brightness ? SCFindSlider(host) : SCFindExactSlider(host);
+    if (!slider) slider = SCFindSlider(host);
     if (!slider && CGRectGetHeight(host.bounds) > CGRectGetWidth(host.bounds) * 1.15 &&
         CGRectGetWidth(host.bounds) >= 24 && CGRectGetWidth(host.bounds) <= 160) slider = host;
     if (!slider) return;
@@ -58,6 +69,8 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
         label.minimumScaleFactor = 0.6;
         objc_setAssociatedObject(controller, &SCLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    label.hidden = NO;
+    label.alpha = 1.0;
     label.text = [NSString stringWithFormat:@"%ld%%", (long)lroundf(fminf(1.f, fmaxf(0.f, value))*100.f)];
     CGRect rect = [slider convertRect:slider.bounds toView:host];
     CGFloat width = MIN(64.0, CGRectGetWidth(rect)-4.0);
@@ -96,8 +109,8 @@ static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
         UIViewController *c = (UIViewController *)next;
         if (c.isViewLoaded && c.view == view) {
             SCLog([NSString stringWithFormat:@"controller %@ %.0fx%.0f", NSStringFromClass(c.class), view.bounds.size.width, view.bounds.size.height]);
-            BOOL brightness = [cn containsString:@"brightness"];
-            BOOL volume = [cn containsString:@"volume"] && ![cn containsString:@"elastic"];
+            BOOL brightness = [cn isEqualToString:@"ccuidisplaymoduleviewcontroller"];
+            BOOL volume = [cn isEqualToString:@"mruvolumeviewcontroller"];
             if ((brightness || volume) && ![cn containsString:@"slider"] &&
                 view.bounds.size.width >= 24 && view.bounds.size.width <= 220 &&
                 view.bounds.size.height > view.bounds.size.width * 1.15) {
@@ -120,7 +133,7 @@ static void SCScanWindows(void) {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         SCSeen = [NSMutableSet set];
-        [@"SugarCane17 beta3\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"SugarCane17 beta4\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             SCScanWindows();
