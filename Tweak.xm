@@ -109,15 +109,18 @@ static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
     for (UIView *child in [view.subviews copy]) SCScan(child, cc, depth+1);
 }
 static void SCScanWindows(void) {
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (!w.hidden && w.alpha > 0.01) SCScan(w, NO, 0);
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (!w.hidden && w.alpha > 0.01) SCScan(w, NO, 0);
+        }
     }
 }
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         SCSeen = [NSMutableSet set];
-        [@"SugarCane17 beta2\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"SugarCane17 beta3\n" writeToFile:SCPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             SCScanWindows();
