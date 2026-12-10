@@ -3,7 +3,6 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <math.h>
-#import <stdlib.h>
 
 static char SCLabelKey;
 
@@ -70,18 +69,6 @@ static UIViewController *SCModule(UIView *view) {
 
 static __weak UIViewController *SCTouchModule;
 static BOOL SCAdjusting;
-static NSString * const SCTracePath = @"/var/mobile/Media/SugarCane17-steps.txt";
-
-static void SCTrace(NSString *line) {
-    static unsigned count = 0;
-    if (count++ >= 3000) return;
-    NSFileHandle *f = [NSFileHandle fileHandleForWritingAtPath:SCTracePath];
-    if (!f) return;
-    [f seekToEndOfFile];
-    [f writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
-    [f closeFile];
-}
-
 static double SCReadSlider(id slider) {
     SEL sel = @selector(value);
     Method m = class_getInstanceMethod([slider class], sel);
@@ -122,22 +109,15 @@ static BOOL SCSliderControl(UIControl *control) {
            [control isKindOfClass:UISlider.class];
 }
 
-static char SCLastTargetKey;
-static void SCQuantize(UIControl *control, UIViewController *module) {
+static void SCQuantize(UIControl *control) {
     double raw = SCReadSlider(control);
     if (!isfinite(raw) || raw < 0.0 || raw > 1.0) return;
     double target = round(raw * 20.0) / 20.0;
     if (fabs(target - raw) < 0.00001) return;
     SCAdjusting = YES;
-    BOOL changed = SCWriteSlider(control, target);
+    SCWriteSlider(control, target);
     SCAdjusting = NO;
-    NSNumber *previous = objc_getAssociatedObject(control, &SCLastTargetKey);
-    double result = SCReadSlider(control);
-    if (!previous || fabs(previous.doubleValue-target) > 0.00001 || !changed || fabs(result-target) > 0.00001) {
-        SCTrace([NSString stringWithFormat:@"%@ %@ raw=%.4f target=%.4f result=%.4f setter=%d",
-            NSStringFromClass(module.class), NSStringFromClass(control.class), raw, target, result, changed]);
-        objc_setAssociatedObject(control, &SCLastTargetKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+
 }
 
 %group SCSteps
@@ -163,7 +143,7 @@ static void SCQuantize(UIControl *control, UIViewController *module) {
     if (SCSliderControl(self) && (SCTouchModule || self.isTracking)) {
         module = SCModule(self);
         if (module && (module == SCTouchModule || self.isTracking)) {
-            SCQuantize(self, module);
+            SCQuantize(self);
         }
     }
     %orig;
@@ -180,7 +160,7 @@ static void SCQuantize(UIControl *control, UIViewController *module) {
         UIControl *control = (UIControl *)sender;
         UIViewController *module = SCModule(control);
         if (module == (id)self && (module == SCTouchModule || control.isTracking)) {
-            SCQuantize(control, module);
+            SCQuantize(control);
         }
     }
     %orig;
@@ -200,7 +180,6 @@ static void SCInstallVolumeCallback(void) {
     if (ret[0] != 'v' || arg[0] != '@') return;
     %init(SCVolumeCallback);
     installed = YES;
-    SCTrace(@"native volume callback installed");
 }
 
 // Hardware presses use a separate native path while Control Center is open.
@@ -226,7 +205,6 @@ static double SCStepDelta(double delta) {
 %hook MRUHardwareVolumeDataSource
 - (void)changeVolumeBy:(double)delta {
     double adjusted = SCStepDelta(delta);
-    if (SCActiveVolumeSlider()) SCTrace([NSString stringWithFormat:@"MRU hardware delta %.4f -> %.4f",delta,adjusted]);
     %orig(adjusted);
 }
 %end
@@ -236,7 +214,6 @@ static double SCStepDelta(double delta) {
 %hook MPVolumeHardwareButtonController
 - (void)_changeVolumeBy:(double)delta {
     double adjusted = SCStepDelta(delta);
-    if (SCActiveVolumeSlider()) SCTrace([NSString stringWithFormat:@"MP hardware delta %.4f -> %.4f",delta,adjusted]);
     %orig(adjusted);
 }
 %end
@@ -259,7 +236,6 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
     double expected = fmin(1.0, fmax(0.0, before + direction * 0.05));
     double native = fmin(1.0, fmax(0.0, before + direction * 0.0625));
     if (fabs(after-expected) < 0.001) {
-        SCTrace([NSString stringWithFormat:@"hardware already correct %.4f -> %.4f", before, after]);
         return;
     }
     if (retry && fabs(after-before) < 0.001) {
@@ -271,7 +247,6 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
     // Correct only an observed native 6.25-point step. If VolumePercent or
     // a native delta hook already produced 5 points, do not change it again.
     if (fabs(after-native) >= 0.001 || fabs(after-before) < 0.001) {
-        SCTrace([NSString stringWithFormat:@"hardware unchanged by fallback before=%.4f observed=%.4f",before,after]);
         return;
     }
     UIViewController *module = SCModule(slider);
@@ -282,7 +257,6 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
     SCAdjusting = NO;
     if (wrote && fabs(SCReadSlider(slider)-expected) < 0.001) {
         ((void (*)(id, SEL, id))objc_msgSend)(module, action, slider);
-        SCTrace([NSString stringWithFormat:@"hardware fallback %.4f -> %.4f target=%.4f",before,after,expected]);
     }
 }
 
@@ -294,7 +268,6 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
     NSUInteger token = ++SCPressToken;
     %orig;
     if (slider && isfinite(before)) {
-        SCTrace([NSString stringWithFormat:@"hardware up before=%.4f",before]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             SCFinishHardware(token, slider, before, 1, YES);
         });
@@ -306,7 +279,6 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
     NSUInteger token = ++SCPressToken;
     %orig;
     if (slider && isfinite(before)) {
-        SCTrace([NSString stringWithFormat:@"hardware down before=%.4f",before]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             SCFinishHardware(token, slider, before, -1, YES);
         });
@@ -318,55 +290,15 @@ static void SCFinishHardware(NSUInteger token, UIView *slider, double before, in
 static void SCInstallHardware(void) {
     static BOOL mru, mp, buttons;
     if (!mru && SCMethodMatches(NSClassFromString(@"MRUHardwareVolumeDataSource"), @selector(changeVolumeBy:), 'd')) {
-        %init(SCMRUHardware); mru = YES; SCTrace(@"MRU hardware hook installed");
+        %init(SCMRUHardware); mru = YES;
     }
     if (!mp && SCMethodMatches(NSClassFromString(@"MPVolumeHardwareButtonController"), @selector(_changeVolumeBy:), 'd')) {
-        %init(SCMPHardware); mp = YES; SCTrace(@"MP hardware hook installed");
+        %init(SCMPHardware); mp = YES;
     }
     Class cls = NSClassFromString(@"SBVolumeHardwareButtonActions");
     if (!buttons && SCMethodMatches(cls, @selector(volumeIncreasePressDownWithModifiers:), 'q') &&
         SCMethodMatches(cls, @selector(volumeDecreasePressDownWithModifiers:), 'q')) {
-        %init(SCButtonTrace); buttons = YES; SCTrace(@"hardware button hooks installed");
-    }
-}
-
-static char SCSampleKey;
-static void SCSample(UIViewController *module, UIView *slider, BOOL brightness) {
-    double raw = SCReadSlider(slider);
-    double system = brightness ? UIScreen.mainScreen.brightness : [AVAudioSession sharedInstance].outputVolume;
-    NSString *line = [NSString stringWithFormat:@"%@ observed slider=%.4f %@=%.4f",
-        brightness ? @"brightness" : @"volume", raw,
-        brightness ? @"screen" : @"audioSession", system];
-    NSString *previous = objc_getAssociatedObject(module, &SCSampleKey);
-    if ([line isEqualToString:previous]) return;
-    objc_setAssociatedObject(module, &SCSampleKey, line, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    SCTrace(line);
-}
-
-static void SCDescribeSlider(UIView *slider) {
-    static NSMutableSet *seen;
-    if (!seen) seen = [NSMutableSet set];
-    NSString *name = NSStringFromClass(slider.class);
-    if ([seen containsObject:name]) return;
-    [seen addObject:name];
-    SCTrace([NSString stringWithFormat:@"slider %@ UIControl=%d value=%.4f", name,
-        [slider isKindOfClass:UIControl.class], SCReadSlider(slider)]);
-    if ([slider isKindOfClass:UIControl.class]) {
-        UIControl *control = (UIControl *)slider;
-        for (id target in control.allTargets) {
-            SCTrace([NSString stringWithFormat:@"target %@ actions %@", NSStringFromClass([target class]),
-                [control actionsForTarget:target forControlEvent:UIControlEventValueChanged]]);
-        }
-    }
-    for (Class c = slider.class; c && c != UIView.class; c = class_getSuperclass(c)) {
-        unsigned n = 0;
-        Method *methods = class_copyMethodList(c, &n);
-        for (unsigned i = 0; i < n; i++) {
-            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-            if ([sel.lowercaseString containsString:@"value"] || [sel.lowercaseString containsString:@"tracking"])
-                SCTrace([NSString stringWithFormat:@"%@ %@ %s", NSStringFromClass(c), sel, method_getTypeEncoding(methods[i])]);
-        }
-        free(methods);
+        %init(SCButtonTrace); buttons = YES;
     }
 }
 
@@ -379,8 +311,6 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
         CGRectGetWidth(host.bounds) >= 24 && CGRectGetWidth(host.bounds) <= 160) slider = host;
     if (!slider) return;
     if (!brightness) SCVisibleVolumeSlider = slider;
-    SCDescribeSlider(slider);
-    SCSample(controller, slider, brightness);
     float value = brightness ? (float)UIScreen.mainScreen.brightness : SCVolume(slider);
     if (!isfinite(value)) return;
     UILabel *label = objc_getAssociatedObject(controller, &SCLabelKey);
@@ -442,7 +372,6 @@ static void SCScanWindows(void) {
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [@"SugarCane17 1.1.0 beta3\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         %init(SCSteps);
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
