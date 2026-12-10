@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <math.h>
+#import <stdlib.h>
 
 static char SCLabelKey;
 
@@ -47,6 +48,150 @@ static float SCVolume(UIView *slider) {
     return [AVAudioSession sharedInstance].outputVolume;
 }
 
+// Quantize only user actions inside the two Control Center modules.
+static UIViewController *SCModule(UIView *view) {
+    for (UIView *v = view; v; v = v.superview) {
+        UIResponder *r = v.nextResponder;
+        if (![r isKindOfClass:UIViewController.class]) continue;
+        NSString *name = NSStringFromClass(r.class);
+        if ([name isEqualToString:@"CCUIDisplayModuleViewController"] ||
+            [name isEqualToString:@"MRUVolumeViewController"]) {
+            UIViewController *c = (UIViewController *)r;
+            // Exclude volume views outside the Control Center.
+            for (UIView *p = v.superview; p; p = p.superview) {
+                NSString *a = NSStringFromClass(p.class);
+                NSString *b = NSStringFromClass(p.nextResponder.class);
+                if ([a hasPrefix:@"CCUI"] || [b hasPrefix:@"CCUI"]) return c;
+            }
+        }
+    }
+    return nil;
+}
+
+static __weak UIViewController *SCTouchModule;
+static BOOL SCAdjusting;
+static NSString * const SCTracePath = @"/var/mobile/Media/SugarCane17-steps.txt";
+
+static void SCTrace(NSString *line) {
+    static unsigned count = 0;
+    if (count++ >= 240) return;
+    NSFileHandle *f = [NSFileHandle fileHandleForWritingAtPath:SCTracePath];
+    if (!f) return;
+    [f seekToEndOfFile];
+    [f writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+    [f closeFile];
+}
+
+static double SCReadSlider(id slider) {
+    SEL sel = @selector(value);
+    Method m = class_getInstanceMethod([slider class], sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return NAN;
+    char type[16] = {0};
+    method_getReturnType(m, type, sizeof(type));
+    if (type[0] == 'f') return ((float (*)(id, SEL))objc_msgSend)(slider, sel);
+    if (type[0] == 'd') return ((double (*)(id, SEL))objc_msgSend)(slider, sel);
+    return NAN;
+}
+
+static BOOL SCWriteSlider(id slider, double value) {
+    SEL sels[] = { @selector(setValue:animated:), @selector(setValue:) };
+    for (unsigned i = 0; i < 2; i++) {
+        SEL sel = sels[i];
+        Method m = class_getInstanceMethod([slider class], sel);
+        if (!m || method_getNumberOfArguments(m) != (i == 0 ? 4 : 3)) continue;
+        char arg[16] = {0}, ret[16] = {0}, flag[16] = {0};
+        method_getReturnType(m, ret, sizeof(ret));
+        method_getArgumentType(m, 2, arg, sizeof(arg));
+        if (ret[0] != 'v' || (arg[0] != 'f' && arg[0] != 'd')) continue;
+        if (i == 0) {
+            method_getArgumentType(m, 3, flag, sizeof(flag));
+            if (flag[0] != 'B' && flag[0] != 'c') continue;
+            if (arg[0] == 'f') ((void (*)(id, SEL, float, BOOL))objc_msgSend)(slider, sel, (float)value, NO);
+            else ((void (*)(id, SEL, double, BOOL))objc_msgSend)(slider, sel, value, NO);
+        } else {
+            if (arg[0] == 'f') ((void (*)(id, SEL, float))objc_msgSend)(slider, sel, (float)value);
+            else ((void (*)(id, SEL, double))objc_msgSend)(slider, sel, value);
+        }
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL SCSliderControl(UIControl *control) {
+    return [NSStringFromClass(control.class).lowercaseString containsString:@"slider"] ||
+           [control isKindOfClass:UISlider.class];
+}
+
+static void SCQuantize(UIControl *control, UIViewController *module) {
+    double raw = SCReadSlider(control);
+    if (!isfinite(raw) || raw < 0.0 || raw > 1.0) return;
+    double target = round(raw * 20.0) / 20.0;
+    if (fabs(target - raw) < 0.00001) return;
+    SCAdjusting = YES;
+    BOOL changed = SCWriteSlider(control, target);
+    SCAdjusting = NO;
+    SCTrace([NSString stringWithFormat:@"%@ %@ raw=%.4f target=%.4f result=%.4f setter=%d",
+        NSStringFromClass(module.class), NSStringFromClass(control.class), raw, target, SCReadSlider(control), changed]);
+}
+
+%group SCSteps
+%hook UIApplication
+- (void)sendEvent:(UIEvent *)event {
+    UIViewController *previous = SCTouchModule;
+    if (event.type == UIEventTypeTouches) {
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase == UITouchPhaseCancelled || touch.phase == UITouchPhaseStationary) continue;
+            UIViewController *module = SCModule(touch.view);
+            if (module) { SCTouchModule = module; break; }
+        }
+    }
+    %orig;
+    SCTouchModule = previous;
+}
+%end
+
+%hook UIControl
+- (void)sendAction:(SEL)action to:(id)target forEvent:(UIEvent *)event {
+    if (SCAdjusting) return;
+    UIViewController *module = nil;
+    if (SCSliderControl(self) && (SCTouchModule || self.isTracking)) {
+        module = SCModule(self);
+        if (module && (module == SCTouchModule || self.isTracking)) {
+            SCQuantize(self, module);
+        }
+    }
+    %orig;
+}
+%end
+%end
+
+static void SCDescribeSlider(UIView *slider) {
+    static NSMutableSet *seen;
+    if (!seen) seen = [NSMutableSet set];
+    NSString *name = NSStringFromClass(slider.class);
+    if ([seen containsObject:name]) return;
+    [seen addObject:name];
+    SCTrace([NSString stringWithFormat:@"slider %@ UIControl=%d value=%.4f", name,
+        [slider isKindOfClass:UIControl.class], SCReadSlider(slider)]);
+    if ([slider isKindOfClass:UIControl.class]) {
+        UIControl *control = (UIControl *)slider;
+        for (id target in control.allTargets) {
+            SCTrace([NSString stringWithFormat:@"target %@ actions %@", NSStringFromClass([target class]),
+                [control actionsForTarget:target forControlEvent:UIControlEventValueChanged]]);
+        }
+    }
+    for (Class c = slider.class; c && c != UIView.class; c = class_getSuperclass(c)) {
+        unsigned n = 0;
+        Method *methods = class_copyMethodList(c, &n);
+        for (unsigned i = 0; i < n; i++) {
+            NSString *sel = NSStringFromSelector(method_getName(methods[i]));
+            if ([sel.lowercaseString containsString:@"value"] || [sel.lowercaseString containsString:@"tracking"])
+                SCTrace([NSString stringWithFormat:@"%@ %@ %s", NSStringFromClass(c), sel, method_getTypeEncoding(methods[i])]);
+        }
+        free(methods);
+    }
+}
+
 static void SCRefresh(UIViewController *controller, BOOL brightness) {
     if (!controller.isViewLoaded || !controller.view.window) return;
     UIView *host = controller.view;
@@ -55,6 +200,7 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
     if (!slider && CGRectGetHeight(host.bounds) > CGRectGetWidth(host.bounds) * 1.15 &&
         CGRectGetWidth(host.bounds) >= 24 && CGRectGetWidth(host.bounds) <= 160) slider = host;
     if (!slider) return;
+    SCDescribeSlider(slider);
     float value = brightness ? (float)UIScreen.mainScreen.brightness : SCVolume(slider);
     if (!isfinite(value)) return;
     UILabel *label = objc_getAssociatedObject(controller, &SCLabelKey);
@@ -113,6 +259,8 @@ static void SCScanWindows(void) {
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [@"SugarCane17 1.1.0 beta1\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        %init(SCSteps);
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
             SCScanWindows();
