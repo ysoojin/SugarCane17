@@ -1,6 +1,6 @@
 Package: com.ysoojin.sugarcane17
 Name: SugarCane17
-Version: 1.0.0
+Version: 1.1.0~beta1
 Architecture: iphoneos-arm64e
 Description: Brightness and volume percentages in Control Center for iOS 17 RootHide.
 Maintainer: ysoojin
