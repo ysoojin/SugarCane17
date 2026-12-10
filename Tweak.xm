@@ -74,7 +74,7 @@ static NSString * const SCTracePath = @"/var/mobile/Media/SugarCane17-steps.txt"
 
 static void SCTrace(NSString *line) {
     static unsigned count = 0;
-    if (count++ >= 240) return;
+    if (count++ >= 3000) return;
     NSFileHandle *f = [NSFileHandle fileHandleForWritingAtPath:SCTracePath];
     if (!f) return;
     [f seekToEndOfFile];
@@ -122,6 +122,7 @@ static BOOL SCSliderControl(UIControl *control) {
            [control isKindOfClass:UISlider.class];
 }
 
+static char SCLastTargetKey;
 static void SCQuantize(UIControl *control, UIViewController *module) {
     double raw = SCReadSlider(control);
     if (!isfinite(raw) || raw < 0.0 || raw > 1.0) return;
@@ -130,8 +131,13 @@ static void SCQuantize(UIControl *control, UIViewController *module) {
     SCAdjusting = YES;
     BOOL changed = SCWriteSlider(control, target);
     SCAdjusting = NO;
-    SCTrace([NSString stringWithFormat:@"%@ %@ raw=%.4f target=%.4f result=%.4f setter=%d",
-        NSStringFromClass(module.class), NSStringFromClass(control.class), raw, target, SCReadSlider(control), changed]);
+    NSNumber *previous = objc_getAssociatedObject(control, &SCLastTargetKey);
+    double result = SCReadSlider(control);
+    if (!previous || fabs(previous.doubleValue-target) > 0.00001 || !changed || fabs(result-target) > 0.00001) {
+        SCTrace([NSString stringWithFormat:@"%@ %@ raw=%.4f target=%.4f result=%.4f setter=%d",
+            NSStringFromClass(module.class), NSStringFromClass(control.class), raw, target, result, changed]);
+        objc_setAssociatedObject(control, &SCLastTargetKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 %group SCSteps
@@ -164,6 +170,51 @@ static void SCQuantize(UIControl *control, UIViewController *module) {
 }
 %end
 %end
+
+// The device trace identifies the native volume value-change callback.
+%group SCVolumeCallback
+%hook MRUVolumeViewController
+- (void)primarySliderValueDidChange:(id)sender {
+    if (SCAdjusting) return;
+    if ([sender isKindOfClass:UIControl.class]) {
+        UIControl *control = (UIControl *)sender;
+        UIViewController *module = SCModule(control);
+        if (module == (id)self && (module == SCTouchModule || control.isTracking)) {
+            SCQuantize(control, module);
+        }
+    }
+    %orig;
+}
+%end
+%end
+
+static void SCInstallVolumeCallback(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = NSClassFromString(@"MRUVolumeViewController");
+    Method m = cls ? class_getInstanceMethod(cls, @selector(primarySliderValueDidChange:)) : NULL;
+    if (!m || method_getNumberOfArguments(m) != 3) return;
+    char ret[16] = {0}, arg[16] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    method_getArgumentType(m, 2, arg, sizeof(arg));
+    if (ret[0] != 'v' || arg[0] != '@') return;
+    %init(SCVolumeCallback);
+    installed = YES;
+    SCTrace(@"native volume callback installed");
+}
+
+static char SCSampleKey;
+static void SCSample(UIViewController *module, UIView *slider, BOOL brightness) {
+    double raw = SCReadSlider(slider);
+    double system = brightness ? UIScreen.mainScreen.brightness : [AVAudioSession sharedInstance].outputVolume;
+    NSString *line = [NSString stringWithFormat:@"%@ observed slider=%.4f %@=%.4f",
+        brightness ? @"brightness" : @"volume", raw,
+        brightness ? @"screen" : @"audioSession", system];
+    NSString *previous = objc_getAssociatedObject(module, &SCSampleKey);
+    if ([line isEqualToString:previous]) return;
+    objc_setAssociatedObject(module, &SCSampleKey, line, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    SCTrace(line);
+}
 
 static void SCDescribeSlider(UIView *slider) {
     static NSMutableSet *seen;
@@ -201,6 +252,7 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
         CGRectGetWidth(host.bounds) >= 24 && CGRectGetWidth(host.bounds) <= 160) slider = host;
     if (!slider) return;
     SCDescribeSlider(slider);
+    SCSample(controller, slider, brightness);
     float value = brightness ? (float)UIScreen.mainScreen.brightness : SCVolume(slider);
     if (!isfinite(value)) return;
     UILabel *label = objc_getAssociatedObject(controller, &SCLabelKey);
@@ -249,6 +301,7 @@ static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
     for (UIView *child in [view.subviews copy]) SCScan(child, cc, depth+1);
 }
 static void SCScanWindows(void) {
+    SCInstallVolumeCallback();
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -259,7 +312,7 @@ static void SCScanWindows(void) {
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [@"SugarCane17 1.1.0 beta1\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"SugarCane17 1.1.0 beta2\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         %init(SCSteps);
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
