@@ -203,6 +203,133 @@ static void SCInstallVolumeCallback(void) {
     SCTrace(@"native volume callback installed");
 }
 
+// Hardware presses use a separate native path while Control Center is open.
+static __weak UIView *SCVisibleVolumeSlider;
+static NSUInteger SCPressToken;
+
+static UIView *SCActiveVolumeSlider(void) {
+    UIView *slider = SCVisibleVolumeSlider;
+    UIWindow *window = slider.window;
+    if (!window || !SCModule(slider)) return nil;
+    for (UIView *v = slider; v; v = v.superview)
+        if (v.hidden || v.alpha < 0.01) return nil;
+    if (!CGRectIntersectsRect([slider convertRect:slider.bounds toView:window], window.bounds)) return nil;
+    return slider;
+}
+
+static double SCStepDelta(double delta) {
+    return isfinite(delta) && fabs(fabs(delta)-0.0625) < 0.0001 && SCActiveVolumeSlider()
+        ? copysign(0.05, delta) : delta;
+}
+
+%group SCMRUHardware
+%hook MRUHardwareVolumeDataSource
+- (void)changeVolumeBy:(double)delta {
+    double adjusted = SCStepDelta(delta);
+    if (SCActiveVolumeSlider()) SCTrace([NSString stringWithFormat:@"MRU hardware delta %.4f -> %.4f",delta,adjusted]);
+    %orig(adjusted);
+}
+%end
+%end
+
+%group SCMPHardware
+%hook MPVolumeHardwareButtonController
+- (void)_changeVolumeBy:(double)delta {
+    double adjusted = SCStepDelta(delta);
+    if (SCActiveVolumeSlider()) SCTrace([NSString stringWithFormat:@"MP hardware delta %.4f -> %.4f",delta,adjusted]);
+    %orig(adjusted);
+}
+%end
+%end
+
+static BOOL SCMethodMatches(Class cls, SEL sel, char arg) {
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (!m || method_getNumberOfArguments(m) != 3) return NO;
+    char a[16] = {0}, r[16] = {0};
+    method_getArgumentType(m, 2, a, sizeof(a));
+    method_getReturnType(m, r, sizeof(r));
+    return a[0] == arg && r[0] == 'v';
+}
+
+static void SCFinishHardware(NSUInteger token, UIView *slider, double before, int direction, BOOL retry) {
+    if (token != SCPressToken || slider != SCActiveVolumeSlider() || SCTouchModule || SCAdjusting) return;
+    if (![slider isKindOfClass:UIControl.class] || ((UIControl *)slider).isTracking) return;
+    double after = SCReadSlider(slider);
+    if (!isfinite(after)) return;
+    double expected = fmin(1.0, fmax(0.0, before + direction * 0.05));
+    double native = fmin(1.0, fmax(0.0, before + direction * 0.0625));
+    if (fabs(after-expected) < 0.001) {
+        SCTrace([NSString stringWithFormat:@"hardware already correct %.4f -> %.4f", before, after]);
+        return;
+    }
+    if (retry && fabs(after-before) < 0.001) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            SCFinishHardware(token, slider, before, direction, NO);
+        });
+        return;
+    }
+    // Correct only an observed native 6.25-point step. If VolumePercent or
+    // a native delta hook already produced 5 points, do not change it again.
+    if (fabs(after-native) >= 0.001 || fabs(after-before) < 0.001) {
+        SCTrace([NSString stringWithFormat:@"hardware unchanged by fallback before=%.4f observed=%.4f",before,after]);
+        return;
+    }
+    UIViewController *module = SCModule(slider);
+    SEL action = @selector(primarySliderValueDidChange:);
+    if (!SCMethodMatches(module.class, action, '@')) return;
+    SCAdjusting = YES;
+    BOOL wrote = SCWriteSlider(slider, expected);
+    SCAdjusting = NO;
+    if (wrote && fabs(SCReadSlider(slider)-expected) < 0.001) {
+        ((void (*)(id, SEL, id))objc_msgSend)(module, action, slider);
+        SCTrace([NSString stringWithFormat:@"hardware fallback %.4f -> %.4f target=%.4f",before,after,expected]);
+    }
+}
+
+%group SCButtonTrace
+%hook SBVolumeHardwareButtonActions
+- (void)volumeIncreasePressDownWithModifiers:(long long)modifiers {
+    UIView *slider = SCActiveVolumeSlider();
+    double before = slider ? SCReadSlider(slider) : NAN;
+    NSUInteger token = ++SCPressToken;
+    %orig;
+    if (slider && isfinite(before)) {
+        SCTrace([NSString stringWithFormat:@"hardware up before=%.4f",before]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            SCFinishHardware(token, slider, before, 1, YES);
+        });
+    }
+}
+- (void)volumeDecreasePressDownWithModifiers:(long long)modifiers {
+    UIView *slider = SCActiveVolumeSlider();
+    double before = slider ? SCReadSlider(slider) : NAN;
+    NSUInteger token = ++SCPressToken;
+    %orig;
+    if (slider && isfinite(before)) {
+        SCTrace([NSString stringWithFormat:@"hardware down before=%.4f",before]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            SCFinishHardware(token, slider, before, -1, YES);
+        });
+    }
+}
+%end
+%end
+
+static void SCInstallHardware(void) {
+    static BOOL mru, mp, buttons;
+    if (!mru && SCMethodMatches(NSClassFromString(@"MRUHardwareVolumeDataSource"), @selector(changeVolumeBy:), 'd')) {
+        %init(SCMRUHardware); mru = YES; SCTrace(@"MRU hardware hook installed");
+    }
+    if (!mp && SCMethodMatches(NSClassFromString(@"MPVolumeHardwareButtonController"), @selector(_changeVolumeBy:), 'd')) {
+        %init(SCMPHardware); mp = YES; SCTrace(@"MP hardware hook installed");
+    }
+    Class cls = NSClassFromString(@"SBVolumeHardwareButtonActions");
+    if (!buttons && SCMethodMatches(cls, @selector(volumeIncreasePressDownWithModifiers:), 'q') &&
+        SCMethodMatches(cls, @selector(volumeDecreasePressDownWithModifiers:), 'q')) {
+        %init(SCButtonTrace); buttons = YES; SCTrace(@"hardware button hooks installed");
+    }
+}
+
 static char SCSampleKey;
 static void SCSample(UIViewController *module, UIView *slider, BOOL brightness) {
     double raw = SCReadSlider(slider);
@@ -251,6 +378,7 @@ static void SCRefresh(UIViewController *controller, BOOL brightness) {
     if (!slider && CGRectGetHeight(host.bounds) > CGRectGetWidth(host.bounds) * 1.15 &&
         CGRectGetWidth(host.bounds) >= 24 && CGRectGetWidth(host.bounds) <= 160) slider = host;
     if (!slider) return;
+    if (!brightness) SCVisibleVolumeSlider = slider;
     SCDescribeSlider(slider);
     SCSample(controller, slider, brightness);
     float value = brightness ? (float)UIScreen.mainScreen.brightness : SCVolume(slider);
@@ -302,6 +430,8 @@ static void SCScan(UIView *view, BOOL inCC, unsigned depth) {
 }
 static void SCScanWindows(void) {
     SCInstallVolumeCallback();
+    SCInstallHardware();
+    SCVisibleVolumeSlider = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -312,7 +442,7 @@ static void SCScanWindows(void) {
 %ctor {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 17) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [@"SugarCane17 1.1.0 beta2\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"SugarCane17 1.1.0 beta3\n" writeToFile:SCTracePath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         %init(SCSteps);
         // Poll visible hierarchy; module classes may not exist at SpringBoard launch.
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
